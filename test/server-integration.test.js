@@ -7,7 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -89,6 +89,16 @@ async function signUp(baseUrl, email) {
     .join("; ");
   assert.ok(cookie, "signup must set a session cookie");
   return cookie;
+}
+
+async function logIn(baseUrl, email) {
+  const response = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password: "correct-horse-battery-staple" })
+  });
+  assert.equal(response.status, 200, `login failed: ${await response.text()}`);
+  return (response.headers.getSetCookie?.() || []).map((value) => value.split(";")[0]).join("; ");
 }
 
 async function createMeeting(baseUrl, cookie, title = "Integration meeting") {
@@ -562,4 +572,74 @@ test("the meeting list sends an action-item count, not the notes themselves", as
     "but the count the rows render is there"
   );
   assert.equal(JSON.stringify(listed).includes(full.artifacts.notes.summary.slice(0, 40)), false, "no summary text either");
+});
+
+async function startMeeting(baseUrl, cookie, meetingId) {
+  const response = await fetch(`${baseUrl}/api/meetings/${meetingId}/start`, {
+    method: "POST",
+    headers: { Cookie: cookie }
+  });
+  assert.ok(response.status < 300, `start failed: ${response.status} ${await response.text()}`);
+}
+
+// The job runs after /start has answered, so the status it lands in is polled for.
+async function waitForStatus(baseUrl, cookie, meetingId, status) {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const { meeting } = await (await fetch(`${baseUrl}/api/meetings/${meetingId}`, { headers: { Cookie: cookie } })).json();
+    if (meeting.status === status) return meeting;
+    if (Date.now() > deadline) assert.fail(`meeting stayed ${meeting.status}, expected ${status}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+// Two people with the same event: the first sends the bot, the second follows it.
+async function recorderAndFollower(baseUrl) {
+  const recorderOwner = await signUp(baseUrl, "recorder@example.com");
+  const followerOwner = await signUp(baseUrl, "follower@example.com");
+  const recorder = await createMeeting(baseUrl, recorderOwner, "Standup");
+  await startMeeting(baseUrl, recorderOwner, recorder.id);
+  await waitForStatus(baseUrl, recorderOwner, recorder.id, "queued");
+  const follower = await createMeeting(baseUrl, followerOwner, "Standup");
+  await startMeeting(baseUrl, followerOwner, follower.id);
+  await waitForStatus(baseUrl, followerOwner, follower.id, "following");
+  return { recorder, follower, followerOwner };
+}
+
+test("a worker reporting failure fails the meetings following its recording", async (t) => {
+  const server = await startServer();
+  t.after(() => server.stop());
+  const { recorder, follower, followerOwner } = await recorderAndFollower(server.baseUrl);
+
+  const reported = await fetch(`${server.baseUrl}/api/runner/meetings/${recorder.id}`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${RUNNER_TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ status: "failed", statusMessage: "Timed out waiting for Google Meet to admit the bot." })
+  });
+  assert.equal(reported.status, 200);
+
+  const settled = await waitForStatus(server.baseUrl, followerOwner, follower.id, "failed");
+  assert.match(settled.statusMessage, /shared recording/);
+});
+
+test("boot fails followers whose recording already failed while nobody told them", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "opennotetaker-orphans-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+
+  const first = await startServer({ DATA_DIR: dataDir });
+  const { recorder, follower } = await recorderAndFollower(first.baseUrl);
+  await first.stop();
+
+  // The state production was left in: the recording failed through a path that never
+  // reached its followers, so they sat "following" a dead meeting indefinitely.
+  const storePath = join(dataDir, "meetings.json");
+  const state = JSON.parse(await readFile(storePath, "utf8"));
+  state.meetings.find((meeting) => meeting.id === recorder.id).status = "failed";
+  await writeFile(storePath, JSON.stringify(state));
+
+  const second = await startServer({ DATA_DIR: dataDir });
+  t.after(() => second.stop());
+  const followerOwner = await logIn(second.baseUrl, "follower@example.com");
+  const settled = await waitForStatus(second.baseUrl, followerOwner, follower.id, "failed");
+  assert.match(settled.statusMessage, /shared recording/);
 });
