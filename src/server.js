@@ -273,6 +273,9 @@ await store.pruneExpiredArtifacts(Date.now(), { isActiveStatus: isActiveJobStatu
 // than in the store, and it has a second reason to be deleted (the disk budget) that the
 // transcript sweep knows nothing about.
 await sweepVideoRetention(Date.now()).catch((error) => console.error(error));
+// Followers stranded by a recording that failed before failures reached them (the
+// runner PATCH path skipped it) would otherwise show as in progress forever.
+await failOrphanedFollowers().catch((error) => console.error(error));
 const retentionSweeper = setInterval(() => {
   store.pruneExpiredArtifacts(Date.now(), { isActiveStatus: isActiveJobStatus }).catch((error) => console.error(error));
   sweepVideoRetention(Date.now()).catch((error) => console.error(error));
@@ -1618,6 +1621,12 @@ async function route(request, response) {
 
     await renewRunnerLease(meeting);
     const updated = await store.updateMeeting(meeting.id, patch);
+    // This is how a fleet worker reports a bot that never got in (admission timeout,
+    // alone with nobody, sent away from Meet) — the commonest failure there is, so it has
+    // to release followers exactly like the server-side failure paths do.
+    if (patch.status === "failed") {
+      await propagateFailureToFollowers(meeting.id).catch((error) => console.error(error));
+    }
     return sendJson(response, 200, { meeting: publicMeeting(updated) });
   }
 
@@ -3517,6 +3526,21 @@ async function propagateFailureToFollowers(primaryId) {
       })
       .catch((error) => console.error(error));
   }
+}
+
+async function failOrphanedFollowers() {
+  const failedPrimaries = new Set(
+    store
+      .listMeetings()
+      .filter((meeting) => meeting.status === "following")
+      .map((meeting) => meeting.followsMeetingId)
+      .filter((primaryId) => {
+        const primary = store.getMeeting(primaryId);
+        return !primary || primary.status === "failed";
+      })
+  );
+  for (const primaryId of failedPrimaries) await propagateFailureToFollowers(primaryId);
+  if (failedPrimaries.size > 0) console.log(`released followers of ${failedPrimaries.size} failed recordings`);
 }
 
 function sendJson(response, statusCode, payload) {
